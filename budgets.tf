@@ -2,8 +2,80 @@
 # alarm that watches spending exists — and billing is management-level, which is why these live in
 # bootstrap rather than in platform-core with the rest of the observability work.
 
+# A customer managed key encrypts the topic at rest and rotates yearly. AWS Budgets is the topic's
+# publisher, and the AWS managed SNS key cannot grant a service principal. So this key's policy
+# grants Budgets the two actions it needs to publish to an encrypted topic. The root statement keeps
+# the key administrable through IAM, as the default key policy does.
+data "aws_iam_policy_document" "billing_alerts_key" {
+  statement {
+    sid       = "AccountAdministersKey"
+    actions   = ["kms:*"]
+    resources = ["*"]
+
+    principals {
+      type        = "AWS"
+      identifiers = ["arn:aws:iam::${data.aws_caller_identity.current.account_id}:root"]
+    }
+  }
+
+  statement {
+    sid       = "BudgetsEncryptsAlerts"
+    actions   = ["kms:GenerateDataKey*", "kms:Decrypt"]
+    resources = ["*"]
+
+    principals {
+      type        = "Service"
+      identifiers = ["budgets.amazonaws.com"]
+    }
+
+    condition {
+      test     = "StringEquals"
+      variable = "aws:SourceAccount"
+      values   = [data.aws_caller_identity.current.account_id]
+    }
+  }
+}
+
+resource "aws_kms_key" "billing_alerts" {
+  description         = "Encrypts the lakeworks-billing-alerts SNS topic at rest"
+  enable_key_rotation = true
+  policy              = data.aws_iam_policy_document.billing_alerts_key.json
+}
+
+resource "aws_kms_alias" "billing_alerts" {
+  name          = "alias/lakeworks-billing-alerts"
+  target_key_id = aws_kms_key.billing_alerts.key_id
+}
+
 resource "aws_sns_topic" "billing_alerts" {
-  name = "lakeworks-billing-alerts"
+  name              = "lakeworks-billing-alerts"
+  kms_master_key_id = aws_kms_key.billing_alerts.arn
+}
+
+# AWS Budgets publishes to a topic only where the topic's policy lets it. The condition keeps a
+# budget in any other account from publishing here.
+data "aws_iam_policy_document" "billing_alerts_topic" {
+  statement {
+    sid       = "BudgetsPublishesAlerts"
+    actions   = ["SNS:Publish"]
+    resources = [aws_sns_topic.billing_alerts.arn]
+
+    principals {
+      type        = "Service"
+      identifiers = ["budgets.amazonaws.com"]
+    }
+
+    condition {
+      test     = "StringEquals"
+      variable = "aws:SourceAccount"
+      values   = [data.aws_caller_identity.current.account_id]
+    }
+  }
+}
+
+resource "aws_sns_topic_policy" "billing_alerts" {
+  arn    = aws_sns_topic.billing_alerts.arn
+  policy = data.aws_iam_policy_document.billing_alerts_topic.json
 }
 
 # Email is the starting point, not the destination. Email alerts get read on Monday and a runaway
